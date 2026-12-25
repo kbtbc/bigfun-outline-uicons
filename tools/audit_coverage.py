@@ -19,6 +19,9 @@ Categories reported:
 Usage:
   python tools/audit_coverage.py                 # report to stdout
   python tools/audit_coverage.py --plan out.json # also write a build plan
+  python tools/audit_coverage.py --strict        # exit 1 if any category is non-empty
+                                                 # (the weekly auto-merge gate; all
+                                                 # seven were 0 on 2026-12-21)
 """
 from __future__ import annotations
 
@@ -231,6 +234,8 @@ def main() -> int:
         dest = Path(sys.argv[sys.argv.index("--plan") + 1])
         dest.write_text(json.dumps(report, indent=1), encoding="utf-8")
         print("plan ->", dest)
+    if "--strict" in sys.argv and any(report.values()):
+        return 1
     return 0
 
 
