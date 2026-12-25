@@ -37,7 +37,7 @@ Produce a high-quality, consistent UIcons Pokémon pack for GO maps.
 | `tools/` | The whole pipeline. Not indexed, not part of the pack. |
 | `docs/PIPELINE-HOWTO.md` | This guide. |
 | `docs/qa/sheets/` | Committed QA sheets for the current lock. |
-| `.github/workflows/pokeminers-weekly.yml` | Weekly new-Pokemon watcher (opens a PR, never pushes art unattended). |
+| `.github/workflows/pokeminers-weekly.yml` | Weekly new-Pokemon watcher: opens a PR and merges it itself when the audits and icon checks pass (§10). |
 | `.github/workflows/sync-webp.yml` | Rebuilds and force-pushes the `webp` branch whenever icons change on `main`. |
 
 ### Tools
@@ -57,6 +57,7 @@ Produce a high-quality, consistent UIcons Pokémon pack for GO maps.
 | `tools/audit_sources.py` | Source-exhaustive audit (the reverse direction): every PokeMiners 256 file must be used by some pack file or explained. Catches art that rides no master field: Gigantamax and Urshifu bread modes, Primal. Fails on REAL-GAP. Sorts what it cannot name into legacy-slot, reviewed (`tools/audit-reviewed.json`) and unmapped; only unmapped needs a person. |
 | `tools/sync_resolve.py` | Resolve-drift guard. `tools/resolve-manifest.json` records the source each pack file was built from; this rebuilds any file whose resolution changed. Closes the base-copy hole: a form registered in the master before its art ships (Pikachu Glass Helmet 2026) gets upgraded to real art automatically the week PokeMiners exports it. |
 | `tools/check_public_contract.py` | README, `package.json`, root `index.json` sanity (no `.git` key, UIcons folder set). |
+| `tools/check_pr_icons.py` | Structural gate on the weekly update commit: no deleted or renamed files, only the staged paths, every new or replaced icon 256x256, not blank, pad >= 5, fill <= 246/256. Catches a broken build, not ugly art. |
 | `tools/normalize_rewards.py` | Reward icon size normalization (§6.7). Idempotent; run after adding reward icons. |
 | `tools/export_webp.py` | Re-encodes every pack PNG as lossless WebP in place. Only for the `webp` branch; run by `sync-webp.yml`. |
 | `tools/webp_readme.py` | Swaps the README raw-URL block for the `webp` branch. Run by `sync-webp.yml`. |
@@ -315,6 +316,11 @@ Each of these was tried or shipped and failed. Do not repeat them.
 15. **A green weekly run is not proof of delivery.** Ten weekly runs reported success
     while, from 2026-09-21, delivering nothing. Check that a PR exists after any run whose
     log says `new icons built`.
+16. **A merge made with the job's own token does not start `sync-webp`.** GitHub does not
+    run push-triggered workflows for pushes made with `GITHUB_TOKEN`. The weekly job
+    therefore starts `sync-webp.yml` itself (`gh workflow run`, needs `actions: write`)
+    and fails if no dispatched run appears within two minutes. Without that step the PNG
+    pack would update and the `webp` branch, which the maps read, would not.
 
 ## 8. QA and invariants
 
@@ -376,8 +382,10 @@ never drops files. Icons whose source does not resolve are skipped and left unto
 
 `.github/workflows/pokeminers-weekly.yml` runs Monday 09:00 UTC and on manual dispatch:
 sparse-clones PokeMiners, fetches the game master, runs
-`tools/check_new_pokemon.py --build`, regenerates `index.json`, and **opens a pull
-request** with the report. It never pushes art to `main` unattended.
+`tools/check_new_pokemon.py --build` and `tools/sync_resolve.py --build`, runs the
+audits, regenerates `index.json`, **opens a pull request** with the report, and
+**merges it by itself when every gate passes** (below). Added 2026-12-24 after five
+weekly PRs sat unmerged for a month.
 
 The watcher builds names by §5 rules: the species or form must be in the game master
 and the species must have GO art. Forms with their own art build from it; forms
@@ -388,8 +396,41 @@ resolving. The workflow then runs `tools/audit_coverage.py` and appends the repo
 which also catches form/costume+female combos the watcher does not scan. Anything
 that errors lands in a NEEDS-REVIEW list in the PR body for a human.
 
-The audits are informational, and nothing builds what they report. `audit_sources.py`
-(REAL-GAP) and `audit_coverage.py` (MISSING-GENDER) list names that exist as PokeMiners
+### Auto-merge gates
+
+The PR merges only when all four pass; otherwise it stays open and assigned to
+@kbtbc with a comment saying which gate failed, and the run turns red so GitHub emails
+the failure.
+
+1. `tools/audit_coverage.py --strict` exits 0: all seven categories (MISSING-FORM,
+   NOART-FORM, MISSING-COSTUME, MISSING-GENDER, MISSING-SHINY, WRONG-ART, NEEDS-MAPPING)
+   are 0. They were all 0 on 2026-12-21, so any non-zero is new and needs a person.
+2. `tools/audit_sources.py` exits 0 (REAL-GAP 0). Its unmapped list (3 Xerneas files
+   today) does not block a merge.
+3. `tools/check_pr_icons.py` passes on the update commit (see the tools table). Pad and
+   fill limits are the extremes of the shipped pack: 18,941 of 18,941 files had pad >= 5
+   and fill <= 0.9609375. The lower band 0.93 to 0.96 is not a gate; 399 shipped icons
+   sit below 0.93.
+4. `tools/check_public_contract.py` passes.
+
+These catch a broken build or a missing variant. They do not look at the art, so a
+merged icon can still be ugly. To undo a merge: revert it on `main`; `sync-webp` rebuilds
+`webp` on the revert.
+
+After the merge the job closes older open `pokeminers-update-*` PRs as superseded (each
+update PR contains everything older ones had, because the build always starts from
+`main`), deletes their branches, and starts `sync-webp.yml` (trap 16).
+
+Switches: repository variable `AUTO_MERGE` = `no` turns merging off (PRs open as before).
+Manual dispatch has `merge` (true/false) and `base`; a `base` other than `main` is a
+rehearsal that merges there and never starts the webp rebuild. Rehearsed 2026-12-24 by
+deleting the six Clodsire `980_f3371` icons from a throwaway branch: the job rebuilt
+them, passed every gate, opened and merged PR #9 into that branch, and left `webp`
+alone.
+
+### Reading the audits
+
+`audit_sources.py` (REAL-GAP) and `audit_coverage.py` (MISSING-GENDER) list names that exist as PokeMiners
 art but not in the pack, mainly form+female combos and Gigantamax or Primal bread modes,
 which the watcher does not scan. Read that report in each PR and build the gaps by hand
 through `rebuild_pokemon_256.worker` as the full family (base, `_s`, `_a1`, `_a1_s`, `_a2`,
@@ -411,8 +452,8 @@ Xerneas `pokemon_icon_716_00_old` set: unused rainbow-antlered art, while `716_f
 settled. Add a file to `audit-reviewed.json` only after comparing it by image; the audit
 prints any listed file that is no longer an orphan so stale entries get removed.
 
-The PR assigns @kbtbc as the merge reminder. Merging it is the only manual step:
-`.github/workflows/sync-webp.yml` then fires on the push to `main` (any `.png`,
+The PR assigns @kbtbc, which matters only when a gate holds it. A merge, by the job or
+by hand, leads to `.github/workflows/sync-webp.yml`, which runs on a push to `main` (any `.png`,
 `index.json`, `index.js`, or `README.md` change), rebuilds the `webp` branch from
 scratch (`tools/webp_readme.py` swaps the README raw-URL block, `tools/export_webp.py`
 re-encodes every PNG losslessly, `index.js` reindexes) and force-pushes it. Never

@@ -1,21 +1,40 @@
 ﻿name: Weekly PokeMiners check
 
 # Detects new Pokemon / forms in PokeMiners GO assets and builds them through
-# the locked pipeline. Opens a pull request for review; never pushes art to
-# main unattended.
+# the locked pipeline, opens a pull request, and merges it by itself when every
+# gate passes (both audits clean, structural check of the new icons clean).
+# When any gate fails the PR stays open, a comment says why, and the run turns
+# red so GitHub emails the failure. Off switch: repository variable
+# AUTO_MERGE = no (Settings > Secrets and variables > Actions > Variables).
+#
+# A merge made with the job's own token does not start the "Sync webp branch"
+# workflow, so this job starts it explicitly and checks that the run exists.
 
 on:
   schedule:
     - cron: "0 9 * * 1" # Mondays 09:00 UTC
   workflow_dispatch:
+    inputs:
+      base:
+        description: "Branch the update PR targets. Leave as main. Any other value is a rehearsal: it merges there and never touches the webp branch."
+        type: string
+        default: main
+      merge:
+        description: "Merge automatically when every gate passes"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      BASE: ${{ (github.event_name == 'workflow_dispatch' && inputs.base) || 'main' }}
+      AUTO_MERGE: ${{ ((vars.AUTO_MERGE == 'no') || (github.event_name == 'workflow_dispatch' && inputs.merge == false)) && 'no' || 'yes' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -65,21 +84,29 @@ jobs:
           if [ "$code" != "0" ] && [ "$code" != "2" ]; then exit "$code"; fi
           if [ "$code" = "2" ]; then echo "found=yes" >> "$GITHUB_OUTPUT"; fi
 
-      - name: Coverage audit (informational)
+      - name: Audits (merge gate)
+        id: audit
         env:
           POGO_ASSETS: ${{ github.workspace }}/.cache/pogo_assets
           MASTER_JSON: ${{ github.workspace }}/.cache/master-latest.json
         run: |
-          echo "--- coverage audit (master walk) ---" >> check-report.txt
-          python tools/audit_coverage.py | tee -a check-report.txt
+          set +e
+          echo "--- coverage audit (master walk, strict) ---" >> check-report.txt
+          python tools/audit_coverage.py --strict | tee -a check-report.txt
+          cov=${PIPESTATUS[0]}
           echo "--- source audit (reverse walk) ---" >> check-report.txt
           python tools/audit_sources.py | tee -a check-report.txt
+          src=${PIPESTATUS[0]}
+          set -e
+          echo "coverage audit exit: $cov, source audit exit: $src"
+          echo "ok=$([ "$cov" = "0" ] && [ "$src" = "0" ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
 
       - name: Regenerate index.json
         if: steps.check.outputs.found == 'yes' || steps.sync.outputs.found == 'yes'
         run: node -e "require('./index').update()"
 
       - name: Open pull request
+        id: pr
         if: steps.check.outputs.found == 'yes' || steps.sync.outputs.found == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,5 +126,81 @@ jobs:
           git commit -m "New PokeMiners Pokemon ($(date +%Y-%m-%d))" \
             -m "$(cat check-report.txt)"
           git push -u origin "$branch"
-          gh pr create --fill --assignee kbtbc \
-            --body "$(printf 'Automated weekly PokeMiners check. Merging this will auto-refresh the webp branch.\n\n```\n%s\n```' "$(cat check-report.txt)")"
+          url=$(gh pr create --fill --base "$BASE" --assignee kbtbc \
+            --body "$(printf 'Automated weekly PokeMiners check. It merges itself when the audits and the icon checks pass, and then rebuilds the webp branch.\n\n```\n%s\n```' "$(cat check-report.txt)")")
+          echo "$url"
+          echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Gate checks on the new icons
+        id: gate
+        if: steps.pr.outputs.number != ''
+        run: |
+          set +e
+          python tools/check_pr_icons.py HEAD~1 HEAD | tee gate-report.txt
+          icons=${PIPESTATUS[0]}
+          python tools/check_public_contract.py | tee -a gate-report.txt
+          contract=${PIPESTATUS[0]}
+          set -e
+          echo "icon check exit: $icons, public contract exit: $contract"
+          echo "ok=$([ "$icons" = "0" ] && [ "$contract" = "0" ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+
+      - name: Merge or hold
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.pr.outputs.number }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          AUDIT_OK: ${{ steps.audit.outputs.ok }}
+          GATE_OK: ${{ steps.gate.outputs.ok }}
+        run: |
+          if [ "$AUDIT_OK" != "yes" ] || [ "$GATE_OK" != "yes" ]; then
+            {
+              echo "Held for a human: this PR was not merged automatically."
+              echo
+              echo "- audits clean: $AUDIT_OK"
+              echo "- icon checks clean: $GATE_OK"
+              echo
+              echo '```'
+              cat gate-report.txt 2>/dev/null
+              echo '```'
+              echo
+              echo "The audit output is in the PR description. Fix or review, then merge by hand."
+            } > hold-comment.md
+            gh pr comment "$PR" --body-file hold-comment.md
+            echo "::error::PR #$PR held: audits clean=$AUDIT_OK, icon checks clean=$GATE_OK"
+            exit 1
+          fi
+          if [ "$AUTO_MERGE" != "yes" ]; then
+            echo "Auto-merge is off (AUTO_MERGE variable or the merge input). PR #$PR left open."
+            exit 0
+          fi
+          # 60 s back, so a small clock difference with GitHub cannot hide the run.
+          started=$(date -u -d '-60 seconds' +%Y-%m-%dT%H:%M:%SZ)
+          gh pr merge "$PR" --merge
+          echo "Merged PR #$PR into $BASE."
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" || true
+          # Close older update PRs that this one supersedes.
+          for old in $(gh pr list --state open --base "$BASE" --json number,headRefName \
+              --jq '.[] | select(.headRefName | startswith("pokeminers-update-")) | .number'); do
+            gh pr close "$old" --comment "Superseded by #$PR, which contains everything in this PR."
+            oldbranch=$(gh pr view "$old" --json headRefName --jq .headRefName)
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$oldbranch" || true
+          done
+          if [ "$BASE" != "main" ]; then
+            echo "Rehearsal on $BASE: not starting the webp rebuild."
+            exit 0
+          fi
+          # A merge by GITHUB_TOKEN does not trigger the push-based webp sync.
+          gh workflow run sync-webp.yml --ref main
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            sleep 10
+            n=$(gh run list --workflow sync-webp.yml --event workflow_dispatch \
+                --json createdAt --jq "[.[] | select(.createdAt >= \"$started\")] | length")
+            if [ "$n" -ge 1 ]; then
+              echo "webp rebuild started."
+              exit 0
+            fi
+          done
+          echo "::error::PR #$PR merged but the webp rebuild did not start. Run 'Sync webp branch' by hand."
+          exit 1
